@@ -70,7 +70,10 @@ jobs:
   # NVIDIA GPUs (carries cuBLAS), Vulkan for any GPU. Same identifier, so one
   # replaces the other. See .specs/features/windows-installer/.
   windows:
-    runs-on: windows-latest
+    # cuda on windows-2022 (VS 2022): on the windows-latest image of 20261213
+    # nvcc's cudafe++ crashed (0xC0000005) in CMake's compiler test (run
+    # 51655272765); vulkan passed there and stays on windows-latest
+    runs-on: ${{ matrix.edition == 'cuda' && 'windows-2022' || 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
