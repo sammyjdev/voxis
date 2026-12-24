@@ -243,9 +243,9 @@ vad={} beam={} lang={} load_ms={} warmup_ms={} ready_ms={} devices=gpu:{},cpu:{}
             self.exe_bytes,
             if self.cublas { "present" } else { "absent" },
             self.backend.value(),
-            file_name_only(&self.model),
+            clean(file_name_only(&self.model), name_char, 64),
             self.model_bytes,
-            file_name_only(&self.vad),
+            clean(file_name_only(&self.vad), name_char, 64),
             self.beam,
             clean(self.lang.clone(), |c| c.is_ascii_alphabetic(), 8),
             self.load_ms,
@@ -558,6 +558,10 @@ fn gpu_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '(' | ')' | '-')
 }
 
+fn name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
 // ---------------------------------------------------------------- helpers
 
 /// The last part of a Windows or Unix path.
@@ -742,6 +746,20 @@ beam=5 lang=pt load_ms=800 warmup_ms=120 ready_ms=2100 devices=gpu:1,cpu:1"
         let mut s = Session::new();
         s.set_header(header(Backend::Null));
         assert!(s.render().contains(" backend=null "));
+    }
+
+    #[test]
+    fn header_filters_model_and_vad_names_like_the_other_fields() {
+        let mut h = header(cuda());
+        h.model = "X:\\m\\ggml \"x\" beam=9\nlat.bin".to_owned();
+        h.vad = format!("/v/{}.bin", "s".repeat(80));
+        let mut s = Session::new();
+        s.set_header(h);
+        let text = s.render();
+        let first = text.lines().next().unwrap().to_owned();
+        assert!(first.contains(" model=ggmlxbeam9lat.bin model_bytes="), "{first}");
+        assert!(first.contains(&format!(" vad={} beam=5 ", "s".repeat(64))), "{first}");
+        assert!(!text.contains("beam=9"), "{text}");
     }
 
     #[test]
