@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -43,6 +43,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, SetWindowsHookExW, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP,
 };
+
+#[path = "latency.rs"]
+mod latency;
 
 const RATE: u32 = 16_000;
 const PREROLL_MS: u32 = 200; // LARIS PREROLL_MS
@@ -782,6 +785,7 @@ static LOG_TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// One line of whisper.cpp's own log: remembered when it names the backend,
 /// and kept in a short tail.
 fn note_whisper_log(line: &str) {
+    latency::note_log(line);
     if let Some(found) = observe_backend(line) {
         if let Ok(mut b) = BACKEND.lock() {
             *b = Some(found);
@@ -1098,6 +1102,157 @@ fn dictate_settings(settings: &Value) -> DictateSettings {
     }
 }
 
+// ---------------------------------------------------------------- latency probe
+
+/// One transcription job: the audio, and for the latency file the clocks
+/// read before it was sent (plan windows-latency, S1).
+struct Job {
+    audio: Vec<f32>,
+    hands_free: bool,
+    /// key release or utterance end, unix ms: the dictate log's `release_ms`
+    released: u128,
+    /// push-to-talk only: hook to receipt, release to `stop()`, the orb show
+    hook: Option<Duration>,
+    stop: Option<Duration>,
+    ui: Option<Duration>,
+    /// `to_16k`; in hands-free it runs before `released`
+    rs: Duration,
+    sent: Instant,
+}
+
+impl Job {
+    fn push_to_talk(audio: Vec<f32>, released: u128, [hook, stop, ui, rs]: [Duration; 4]) -> Job {
+        Job { audio, hands_free: false, released, hook: Some(hook), stop: Some(stop), ui: Some(ui), rs, sent: Instant::now() }
+    }
+
+    fn hands_free(audio: Vec<f32>, released: u128, rs: Duration) -> Job {
+        Job { audio, hands_free: true, released, hook: None, stop: None, ui: None, rs, sent: Instant::now() }
+    }
+}
+
+static LATENCY: Mutex<latency::Session> = Mutex::new(latency::Session::new());
+static LATENCY_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static READY_MS: AtomicU64 = AtomicU64::new(0);
+
+fn latency_paste(outcome: &PasteOutcome) -> latency::Paste {
+    match outcome {
+        PasteOutcome::Pasted { .. } => latency::Paste::Ok,
+        PasteOutcome::Empty => latency::Paste::Empty,
+        PasteOutcome::ClipboardFailed(_) => latency::Paste::ClipboardFailed,
+        PasteOutcome::InjectFailed(_) => latency::Paste::InjectFailed,
+        PasteOutcome::SkippedElevated => latency::Paste::SkippedElevated,
+    }
+}
+
+/// The latency line of a job: numbers only, never the text. `after` is
+/// (text stage, unix ms at its end, character count, paste outcome); `None`
+/// is an engine failure.
+fn latency_job(
+    job: &Job,
+    [wait, engine]: [Duration; 2],
+    counted: latency::Counters,
+    last_end: Option<u128>,
+    after: Option<(Duration, u128, u64, &PasteOutcome)>,
+) -> latency::Job {
+    let ready = READY_MS.load(Ordering::SeqCst) as u128;
+    let since = last_end.or((ready > 0).then_some(ready));
+    let mut line = latency::Job {
+        mode: if job.hands_free { latency::Mode::Hf } else { latency::Mode::Ptt },
+        audio_ms: job.audio.len() as u64 * 1000 / RATE as u64,
+        chars: 0,
+        idle_s: since.map_or(0, |s| (job.released.saturating_sub(s) / 1000) as u64),
+        hook_ms: job.hook.map(latency::ms),
+        stop_ms: job.stop.map(latency::ms),
+        ui_ms: job.ui.map(latency::ms),
+        rs_ms: Some(latency::ms(job.rs)),
+        wait_ms: Some(latency::ms(wait)),
+        engine_ms: Some(latency::ms(engine)),
+        text_ms: None,
+        paste_ms: None,
+        released_ms: job.released as u64,
+        injected_ms: None,
+        wlog: counted.wlog,
+        loads: counted.loads,
+        vad_loads: counted.vad_loads,
+        paste: latency::Paste::EngineFailed,
+    };
+    if let Some((text, text_end, chars, outcome)) = after {
+        line.text_ms = Some(latency::ms(text));
+        line.chars = chars;
+        line.paste = latency_paste(outcome);
+        if let PasteOutcome::Pasted { injected_ms, .. } = outcome {
+            line.injected_ms = Some(*injected_ms as u64);
+            line.paste_ms = Some(injected_ms.saturating_sub(text_end) as u64);
+        }
+    }
+    line
+}
+
+/// The header of the latency file, read once the model is ready.
+fn latency_header(model: &std::path::Path, vad: &str, load_ms: u64, warmup_ms: u64) -> latency::Header {
+    let exe = std::env::current_exe().ok();
+    let devices = ggml_devices();
+    let gpus = devices.iter().filter(|d| **d == Device::Gpu).count() as u64;
+    latency::Header {
+        probe: "s1",
+        build: option_env!("GITHUB_SHA").unwrap_or("local").to_owned(),
+        exe_bytes: exe.as_ref().and_then(|e| std::fs::metadata(e).ok()).map_or(0, |m| m.len()),
+        cublas: exe.as_ref().is_some_and(|e| e.with_file_name("cublas64_13.dll").exists()),
+        backend: match observed_backend() {
+            Some(BackendResult::Named(name)) => latency::Backend::Named(name),
+            Some(BackendResult::CpuFallback) => latency::Backend::CpuFallback,
+            None => latency::Backend::Null,
+        },
+        gpu: latency::gpu_name(),
+        model: model.to_string_lossy().into_owned(),
+        model_bytes: std::fs::metadata(model).map_or(0, |m| m.len()),
+        vad: vad.to_owned(),
+        beam: 5,
+        lang: super::LANGUAGE.to_owned(),
+        load_ms,
+        warmup_ms,
+        ready_ms: 0,
+        gpu_devices: gpus,
+        cpu_devices: devices.len() as u64 - gpus,
+    }
+}
+
+/// The whole latency file again, after each job.
+fn write_latency(session: &latency::Session) {
+    let path = LATENCY_FILE.lock().ok().and_then(|p| p.clone());
+    if let Some(path) = path {
+        let _ = std::fs::write(path, session.render());
+    }
+}
+
+fn record_latency(line: latency::Job) {
+    if let Ok(mut session) = LATENCY.lock() {
+        session.push(line);
+        write_latency(&session);
+    }
+}
+
+/// A new file for this session, `latencia-<start>.txt`; a file of an
+/// earlier session is never opened again.
+fn start_latency_file(home: &std::path::Path, started: chrono::DateTime<chrono::Local>, header: latency::Header) {
+    READY_MS.store(unix_ms() as u64, Ordering::SeqCst);
+    let dir = home.join(".voxis").join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = started.format("%Y%m%d-%H%M%S");
+    let path = (1..=9)
+        .map(|n| if n == 1 { format!("latencia-{stamp}.txt") } else { format!("latencia-{stamp}-{n}.txt") })
+        .map(|name| dir.join(name))
+        .find(|p| std::fs::OpenOptions::new().write(true).create_new(true).open(p).is_ok());
+    let Some(path) = path else { return };
+    if let Ok(mut session) = LATENCY.lock() {
+        session.set_header(header);
+        if let Ok(mut file) = LATENCY_FILE.lock() {
+            *file = Some(path);
+        }
+        write_latency(&session);
+    }
+}
+
 pub fn run() {
     watch_parent();
     let home = super::home();
@@ -1113,6 +1268,7 @@ pub fn run() {
     });
 
     let t = Instant::now();
+    let started = chrono::Local::now();
     install_whisper_log();
     let mut cp = WhisperContextParameters::default();
     cp.use_gpu(true);
@@ -1135,11 +1291,22 @@ pub fn run() {
         p.set_vad_params(WhisperVadParams::new());
         p
     };
+    let (mut load_ms, mut warmup_ms) = (0u64, 0u64);
     let (_ctx, mut state) = prepare_model(
         &model,
-        || WhisperContext::new_with_params(&model, cp),
+        || {
+            let at = Instant::now();
+            let ctx = WhisperContext::new_with_params(&model, cp);
+            load_ms = latency::ms(at.elapsed());
+            ctx
+        },
         |ctx| ctx.create_state(),
-        |state| state.full(params(&prompt, &vad), &vec![0.0f32; RATE as usize]).map(|_| ()),
+        |state| {
+            let at = Instant::now();
+            let warm = state.full(params(&prompt, &vad), &vec![0.0f32; RATE as usize]).map(|_| ());
+            warmup_ms = latency::ms(at.elapsed());
+            warm
+        },
     )
     .unwrap_or_else(|e| {
         log_line(&e);
@@ -1148,6 +1315,7 @@ pub fn run() {
     if let Some(note) = backend_note(&ggml_devices(), observed_backend().as_ref()) {
         log_line(note);
     }
+    let mut header = latency_header(&model, &vad, load_ms, warmup_ms);
 
     // no input device, or one that went away before it opened, is a lost microphone: exit 3
     let mic_lost = |e: &str| -> ! {
@@ -1175,8 +1343,7 @@ pub fn run() {
         silence_len: 0,
         floor: 0.003,
     }));
-    // (audio, hands-free, key-release or utterance-end unix ms)
-    let (jobs_tx, jobs_rx) = mpsc::channel::<(Vec<f32>, bool, u128)>();
+    let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
 
     let cap2 = cap.clone();
     let jobs2 = jobs_tx.clone();
@@ -1187,7 +1354,10 @@ pub fn run() {
         let listening = c.mode != Mode::Idle;
         drop(c);
         if let Some(utterance) = finished {
-            let _ = jobs2.send((to_16k(utterance, mic_rate), true, unix_ms()));
+            let at = Instant::now();
+            let audio = to_16k(utterance, mic_rate);
+            let rs = at.elapsed();
+            let _ = jobs2.send(Job::hands_free(audio, unix_ms(), rs));
         }
         since_emit += mono.len();
         // ~25 orb updates per second while the mic is open
@@ -1228,16 +1398,29 @@ pub fn run() {
     // transcription + paste, off the hook thread
     let cap_t = cap.clone();
     std::thread::spawn(move || {
-        for (audio, hands_free, released) in jobs_rx {
+        let mut last_end: Option<u128> = None;
+        for job in jobs_rx {
+            let wait = job.sent.elapsed();
+            let Job { ref audio, hands_free, released, .. } = job;
             let secs = audio.len() as f64 / RATE as f64;
+            let before = latency::counters();
             let t = Instant::now();
-            if state.full(params(&prompt, &vad), &audio).is_err() {
+            let full = state.full(params(&prompt, &vad), audio);
+            let engine = t.elapsed();
+            let counted = latency::counters().since(&before);
+            if full.is_err() {
+                record_latency(latency_job(&job, [wait, engine], counted, last_end, None));
+                last_end = Some(unix_ms());
                 continue;
             }
+            let text_at = Instant::now();
             let text: String = state.as_iter().map(|s| s.to_string()).collect::<String>().trim().to_owned();
             let proc_s = t.elapsed().as_secs_f64();
             // trailing space: consecutive dictations must not glue together
-            let outcome = match paste_text(&text) {
+            let typed = paste_text(&text);
+            let text_took = text_at.elapsed();
+            let text_end = unix_ms();
+            let outcome = match typed {
                 Some(typed) => paste(&typed),
                 None => PasteOutcome::Empty,
             };
@@ -1246,6 +1429,9 @@ pub fn run() {
             if hide_orb_after(&outcome, hands_free, idle) {
                 show(Show::Hidden);
             }
+            let chars = text.chars().count() as u64;
+            record_latency(latency_job(&job, [wait, engine], counted, last_end, Some((text_took, text_end, chars, &outcome))));
+            last_end = Some(unix_ms());
         }
     });
 
@@ -1260,7 +1446,10 @@ pub fn run() {
             c.start(Mode::HandsFree);
         } else if let Some(rest) = cut_utterance(&mut c) {
             // an utterance cut by the key press still gets pasted
-            let _ = jobs_tx.send((to_16k(rest, mic_rate), true, unix_ms()));
+            let at = Instant::now();
+            let audio = to_16k(rest, mic_rate);
+            let rs = at.elapsed();
+            let _ = jobs_tx.send(Job::hands_free(audio, unix_ms(), rs));
         }
         drop(c);
         DICTATING.store(on, Ordering::SeqCst);
@@ -1327,19 +1516,27 @@ pub fn run() {
                     }
                 }
                 Key::Up(at) => {
+                    let hook = at.elapsed();
                     let released = unix_ms();
+                    let released_at = Instant::now();
                     let captured = cap4.lock().unwrap().buf.len();
                     let gesture = g.up(at, captured, mic_rate);
                     if gesture == Gesture::Ignore {
                         continue;
                     }
                     let raw = cap4.lock().unwrap().stop();
+                    let stop = released_at.elapsed();
                     DICTATING.store(false, Ordering::SeqCst);
                     match gesture {
                         Gesture::HandsFreeOn => set_hands_free(true),
                         Gesture::Transcribe => {
+                            let ui_at = Instant::now();
                             show(Show::Transcribing);
-                            let _ = jobs4.send((to_16k(raw, mic_rate), false, released));
+                            let ui = ui_at.elapsed();
+                            let rs_at = Instant::now();
+                            let audio = to_16k(raw, mic_rate);
+                            let rs = rs_at.elapsed();
+                            let _ = jobs4.send(Job::push_to_talk(audio, released, [hook, stop, ui, rs]));
                         }
                         _ => show(Show::Hidden),
                     }
@@ -1355,10 +1552,13 @@ pub fn run() {
         std::process::exit(1);
     }
     READY.store(true, Ordering::SeqCst);
+    let ready = t.elapsed();
     log_line(&format!(
         "ditado pronto em {:.1} s: segure {key_name} para falar, toque duas vezes para hands-free",
-        t.elapsed().as_secs_f64()
+        ready.as_secs_f64()
     ));
+    header.ready_ms = latency::ms(ready);
+    start_latency_file(&home, started, header);
     let _mic = stream;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
