@@ -2,6 +2,8 @@
 import subprocess
 import time
 
+from laris import medidor
+
 # A pending TCC permission prompt (Automation/Accessibility) makes osascript
 # hang forever; without a timeout that freezes the whole single-threaded
 # voice loop - both PTT keys go dead silently. Same mitigation as the
@@ -44,6 +46,7 @@ def type_text(text: str) -> None:
     """
     from laris.app_context import format_for_focus
     text = format_for_focus(text)
+    medidor.marca("texto_ini")
 
     previous_clipboard: bytes | None = None
     try:
@@ -65,6 +68,7 @@ def type_text(text: str) -> None:
     if copied.returncode != 0:
         print(f"[Dictation] pbcopy failed (rc={copied.returncode})")
         return
+    medidor.marca("texto_fim")
 
     try:
         _paste_via_keyboard()
@@ -75,6 +79,7 @@ def type_text(text: str) -> None:
             "grant for Python.app; the dictated text stays on the clipboard"
         )
         return
+    medidor.marca("colar")
 
     # ponytail: fixed settle delay - a slow frontmost app could read the
     # pasteboard only after the restore below and paste the OLD clipboard;

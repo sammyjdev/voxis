@@ -520,7 +520,7 @@ def test_each_hands_free_line_shows_the_audio_length_and_the_stt_time(monkeypatc
     lines = [line for line in capsys.readouterr().out.splitlines()
              if line.startswith("[Voice] hands-free: ")]
 
-    assert lines == ["[Voice] hands-free: 'teste de ditado' (audio=1.5s, stt=0.42s, amp=0.0000)"]
+    assert lines == ["[Voice] hands-free: 15 caracteres (audio=1.5s, stt=0.42s, amp=0.0000)"]
 
 
 def test_parent_watchdog_only_fires_for_a_tray_spawned_daemon(monkeypatch):
