@@ -23,13 +23,23 @@ pub fn params() -> WhisperVadParams {
     p
 }
 
-/// The Silero detector, opened once when dictation starts (CPU, the
-/// library's 4 threads).
+/// VAD threads. The library's 4 missed criterion 6 in CI (median 201 ms on
+/// windows-latest); the plan's one correction is 1 thread.
+pub const THREADS: i32 = 1;
+
+/// How the detector opens: CPU, `THREADS` threads.
+pub fn context_params() -> WhisperVadContextParams {
+    let mut p = WhisperVadContextParams::new();
+    p.set_n_threads(THREADS);
+    p
+}
+
+/// The Silero detector, opened once when dictation starts.
 pub struct Vad(WhisperVadContext);
 
 impl Vad {
     pub fn open(path: &str) -> Result<Vad, String> {
-        WhisperVadContext::new(path, WhisperVadContextParams::new()).map(Vad).map_err(|e| e.to_string())
+        WhisperVadContext::new(path, context_params()).map(Vad).map_err(|e| e.to_string())
     }
 
     /// The speech segments of 16 kHz mono `audio`, as (start, end) in
@@ -248,6 +258,13 @@ mod tests {
     }
 
     #[test]
+    fn the_app_vad_opens_on_the_cpu_with_1_thread() {
+        let p = format!("{:?}", context_params());
+        assert!(p.contains("n_threads: 1,"), "{p}");
+        assert!(p.contains("use_gpu: false,"), "{p}");
+    }
+
+    #[test]
     fn the_synthetic_clips_are_the_same_on_every_run_and_never_silent_noise() {
         assert_eq!(keyboard(2.0, 7), keyboard(2.0, 7));
         assert_ne!(keyboard(2.0, 7), keyboard(2.0, 8));
@@ -288,8 +305,9 @@ mod tests {
     fn audio_c6_the_vad_takes_at_most_200_ms_median_on_a_10_s_clip() {
         let mut vad = vad();
         let word = at_peak(&word("sim-a"), NORMAL);
-        // the word at 4 s of 10 s, over light hiss
-        let mut clip = mix(&silence(10.0, 61), &hiss(10.0, 63, 0.003));
+        // the word at 4 s of 10 s, over light hiss; the noise seeds are new
+        // for the run after the 1-thread correction (plan: one correction)
+        let mut clip = mix(&silence(10.0, 161), &hiss(10.0, 163, 0.003));
         for (i, s) in word.iter().enumerate() {
             clip[4 * RATE + i] += s;
         }
