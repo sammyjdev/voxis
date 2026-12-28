@@ -32,7 +32,7 @@ use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::WindowBuilderExtWindows;
 use tao::window::{Window, WindowBuilder};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadParams};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
@@ -697,6 +697,49 @@ fn mic_start_failure(e: &str) -> (String, i32) {
     (format!("microfone desconectado: {e}"), EXIT_DEVICE_LOST)
 }
 
+/// Whisper's settings for a dictation. No VAD options: `state.full` never
+/// reads them (plan windows-silencio); `hear` runs the VAD first.
+fn whisper_params(prompt: &str) -> FullParams<'static, 'static> {
+    let mut p = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
+    p.set_language(Some(super::LANGUAGE));
+    p.set_no_context(true);
+    p.set_no_timestamps(true);
+    p.set_print_progress(false);
+    p.set_print_realtime(false);
+    p.set_print_special(false);
+    p.set_print_timestamps(false);
+    if !prompt.is_empty() {
+        p.set_initial_prompt(prompt);
+    }
+    p
+}
+
+/// Whether Whisper ran on a recording. The VAD decides first: no speech
+/// means no Whisper call; speech means one slice with 500 ms on each side; a
+/// VAD that did not open or failed sends the whole recording, as before, and
+/// writes `vad=off: <error>` to the log (never dictated text).
+fn hear<E>(
+    vad: Option<&mut speech::Vad>,
+    audio: &[f32],
+    log: &mut dyn FnMut(&str),
+    whisper: impl FnOnce(&[f32]) -> Result<(), E>,
+) -> Result<bool, E> {
+    let found = vad.map_or_else(|| Err("o VAD não abriu".to_owned()), |v| v.segments(audio));
+    match speech::input(found, audio.len()) {
+        speech::Input::Silence => Ok(false),
+        speech::Input::Slice(r) => whisper(&audio[r]).map(|_| true),
+        speech::Input::Whole(e) => {
+            log(&format!("vad=off: {e}"));
+            whisper(audio).map(|_| true)
+        }
+    }
+}
+
+/// The text of Whisper's last run, trimmed.
+fn whisper_text(state: &whisper_rs::WhisperState) -> String {
+    state.as_iter().map(|s| s.to_string()).collect::<String>().trim().to_owned()
+}
+
 /// Load the model, make its state and run the warm-up pass; any step that
 /// fails is `modelo não carregou: <path>: <error>` (AC 45), never a panic.
 fn prepare_model<C, S, E1: std::fmt::Display, E2: std::fmt::Display, E3: std::fmt::Display>(
@@ -1275,24 +1318,6 @@ pub fn run() {
     let mut cp = WhisperContextParameters::default();
     cp.use_gpu(true);
     let vad = vad.to_string_lossy().into_owned();
-    let params = |prompt: &str, vad: &str| {
-        let mut p = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
-        p.set_language(Some(super::LANGUAGE));
-        p.set_no_context(true);
-        p.set_no_timestamps(true);
-        p.set_print_progress(false);
-        p.set_print_realtime(false);
-        p.set_print_special(false);
-        p.set_print_timestamps(false);
-        if !prompt.is_empty() {
-            p.set_initial_prompt(prompt);
-        }
-        // a silent clip with a prompt comes back as the prompt's words
-        p.set_vad_model_path(Some(vad));
-        p.enable_vad(true);
-        p.set_vad_params(WhisperVadParams::new());
-        p
-    };
     let (mut load_ms, mut warmup_ms) = (0u64, 0u64);
     let (_ctx, mut state) = prepare_model(
         &model,
@@ -1305,7 +1330,7 @@ pub fn run() {
         |ctx| ctx.create_state(),
         |state| {
             let at = Instant::now();
-            let warm = state.full(params(&prompt, &vad), &vec![0.0f32; RATE as usize]).map(|_| ());
+            let warm = state.full(whisper_params(&prompt), &vec![0.0f32; RATE as usize]).map(|_| ());
             warmup_ms = latency::ms(at.elapsed());
             warm
         },
@@ -1399,6 +1424,7 @@ pub fn run() {
 
     // transcription + paste, off the hook thread
     let cap_t = cap.clone();
+    let mut vad_ctx = speech::Vad::open(&vad).map_err(|e| log_line(&format!("vad=off: {e}"))).ok();
     std::thread::spawn(move || {
         let mut last_end: Option<u128> = None;
         for job in jobs_rx {
@@ -1406,17 +1432,19 @@ pub fn run() {
             let Job { ref audio, hands_free, released, .. } = job;
             let secs = audio.len() as f64 / RATE as f64;
             let before = latency::counters();
+            // the clock starts before the VAD: engine_ms holds its cost
             let t = Instant::now();
-            let full = state.full(params(&prompt, &vad), audio);
+            let ran = hear(vad_ctx.as_mut(), audio, &mut |l| log_line(l), |a| state.full(whisper_params(&prompt), a).map(|_| ()));
             let engine = t.elapsed();
             let counted = latency::counters().since(&before);
-            if full.is_err() {
+            let Ok(ran) = ran else {
                 record_latency(latency_job(&job, [wait, engine], counted, last_end, None));
                 last_end = Some(unix_ms());
                 continue;
-            }
+            };
             let text_at = Instant::now();
-            let text: String = state.as_iter().map(|s| s.to_string()).collect::<String>().trim().to_owned();
+            // no speech: nothing was transcribed, never the last dictation's text
+            let text = if ran { whisper_text(&state) } else { String::new() };
             let proc_s = t.elapsed().as_secs_f64();
             // trailing space: consecutive dictations must not glue together
             let typed = paste_text(&text);
