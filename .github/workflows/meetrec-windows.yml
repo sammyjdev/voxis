@@ -78,6 +78,7 @@ jobs:
         working-directory: spikes/windows-rust
         run: |
           cargo test -p meetrec --release --no-default-features --no-fail-fast 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP\suite.txt
+          $code = $LASTEXITCODE
           $out = Get-Content $env:RUNNER_TEMP\suite.txt
           if (-not ($out -match '^test result: ')) { throw "the suite did not run (build failed?)" }
           $known = $env:KNOWN_FAILING -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
@@ -86,6 +87,8 @@ jobs:
           "failed: $(@($failed).Count), known: $(@($known).Count)"
           foreach ($f in $failed) { if ($known -contains $f) { "known failing: $f" } else { "NEW FAILURE: $f" } }
           if (@($new).Count -gt 0) { throw "$(@($new).Count) failure(s) outside KNOWN_FAILING" }
+          # a test binary that aborts (an access violation) prints no FAILED line
+          if ($code -ne 0 -and @($failed).Count -eq 0) { throw "cargo test exited $code with no FAILED line" }
           exit 0
 
       # criteria 2-6 (and S2's audio criteria): every ignored test is an

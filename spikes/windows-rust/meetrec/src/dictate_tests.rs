@@ -803,7 +803,7 @@ fn dictate_with(state: &mut whisper_rs::WhisperState, vad: Option<&mut speech::V
         state.full(whisper_params(DEFAULT_PROMPT), a).map(|_| ())
     })
     .expect("whisper ran");
-    let text = if ran { whisper_text(state) } else { String::new() };
+    let text = dictation_text(ran, state);
     (calls, got, text)
 }
 
@@ -851,8 +851,9 @@ fn audio_c7_silence_after_a_dictation_calls_no_whisper_and_pastes_nothing_in_bot
         let line = latency_job(&job_of(&silence, hands_free), [Duration::ZERO; 2], latency::counters(), None, Some((Duration::ZERO, 1, text.chars().count() as u64, &PasteOutcome::Empty)));
         println!("c7 hands_free={hands_free} whisper_calls={calls} chars={}", text.chars().count());
         assert_eq!(calls, 0, "Whisper was called on silence");
-        assert_eq!(text, "", "never the last dictation's text");
-        assert_eq!(paste_text(&text), None, "nothing to paste");
+        // counts only in the messages: never the transcribed text
+        assert!(text.is_empty(), "never the last dictation's text: chars={}", text.chars().count());
+        assert!(paste_text(&text).is_none(), "nothing to paste");
         let line = format!("{line:?}");
         assert!(line.contains("chars: 0,") && line.contains("paste: Empty"), "{line}");
     }
