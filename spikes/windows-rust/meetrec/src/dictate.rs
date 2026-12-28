@@ -740,6 +740,12 @@ fn whisper_text(state: &whisper_rs::WhisperState) -> String {
     state.as_iter().map(|s| s.to_string()).collect::<String>().trim().to_owned()
 }
 
+/// What a dictation pastes: Whisper's text when it ran, else nothing, never
+/// the last dictation's text still held by `state`.
+fn dictation_text(ran: bool, state: &whisper_rs::WhisperState) -> String {
+    if ran { whisper_text(state) } else { String::new() }
+}
+
 /// Load the model, make its state and run the warm-up pass; any step that
 /// fails is `modelo não carregou: <path>: <error>` (AC 45), never a panic.
 fn prepare_model<C, S, E1: std::fmt::Display, E2: std::fmt::Display, E3: std::fmt::Display>(
@@ -1443,8 +1449,7 @@ pub fn run() {
                 continue;
             };
             let text_at = Instant::now();
-            // no speech: nothing was transcribed, never the last dictation's text
-            let text = if ran { whisper_text(&state) } else { String::new() };
+            let text = dictation_text(ran, &state);
             let proc_s = t.elapsed().as_secs_f64();
             // trailing space: consecutive dictations must not glue together
             let typed = paste_text(&text);
