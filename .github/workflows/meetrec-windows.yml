@@ -46,12 +46,16 @@ jobs:
           "VOXIS_TEST_CLIPS=$env:RUNNER_TEMP\clips" >> $env:GITHUB_ENV
 
       # the 2 models by the pins in models.rs, and the 3 CC0 words; any
-      # sha256 that differs stops the job
+      # sha256 that differs stops the job. Wikimedia answers 429 to quick
+      # repeated requests: each file gets up to 6 tries, 20 s apart and more
       - name: Models and test clips
         shell: pwsh
         run: |
           function Get-Pinned($url, $sha, $out) {
-            Invoke-WebRequest $url -OutFile $out -UserAgent "voxis-ci/1.0" -MaximumRetryCount 3 -RetryIntervalSec 10
+            for ($try = 1; ; $try++) {
+              try { Invoke-WebRequest $url -OutFile $out -UserAgent "voxis-ci/1.0 (https://github.com/sammyjdev/voxis)"; break }
+              catch { $why = $_.Exception.Response.StatusCode; if (-not $why) { $why = $_.Exception.GetType().Name }; if ($try -ge 6) { throw "$(Split-Path $out -Leaf): download failed after $try tries ($why)" }; "retry $try $(Split-Path $out -Leaf) ($why)"; Start-Sleep -Seconds (20 * $try) }
+            }
             $got = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
             if ($got -ne $sha) { throw "$(Split-Path $out -Leaf): sha256 $got, expected $sha" }
             "ok $(Split-Path $out -Leaf)"
@@ -66,7 +70,7 @@ jobs:
             @('sim-b.wav', 'https://upload.wikimedia.org/wikipedia/commons/7/73/LL-Q5146_%28por%29-Waldyrious-sim.wav', 'd88271130dea2002769cd78ce2e824a6bfacd383ae8822a1ac59f4f5cf393efe'),
             @('oi.wav', 'https://upload.wikimedia.org/wikipedia/commons/7/73/LL-Q5146_%28por%29-Cathodography-oi.wav', '560fc0668c5d1c8674ca2afe41692531f26978900cdc72e1c46c226a47028cfd')
           )
-          foreach ($c in $clips) { Get-Pinned $c[1] $c[2] (Join-Path $env:VOXIS_TEST_CLIPS $c[0]) }
+          foreach ($c in $clips) { Get-Pinned $c[1] $c[2] (Join-Path $env:VOXIS_TEST_CLIPS $c[0]); Start-Sleep -Seconds 5 }
 
       # criterion 1: the whole suite; a failure outside KNOWN_FAILING fails
       - name: cargo test -p meetrec --release --no-default-features
