@@ -40,6 +40,37 @@ impl Vad {
     }
 }
 
+/// The margin kept on each side of the speech Whisper receives.
+pub const MARGIN_MS: usize = 500;
+
+/// What Whisper gets from one recording.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// no speech: Whisper is not called
+    Silence,
+    /// one slice of the recording, in samples
+    Slice(std::ops::Range<usize>),
+    /// the VAD failed: the whole recording, as before this plan
+    Whole(String),
+}
+
+/// The VAD's answer for a recording of `len` samples, as Whisper's input.
+pub fn input(found: Result<Vec<(f32, f32)>, String>, len: usize) -> Input {
+    let segments = match found {
+        Err(e) => return Input::Whole(e),
+        Ok(s) if s.is_empty() => return Input::Silence,
+        Ok(s) => s,
+    };
+    let rate = super::RATE as usize;
+    let at = |cs: f32| (cs.max(0.0) as f64 * rate as f64 / 100.0).round() as usize;
+    let first = segments.iter().map(|s| s.0).fold(f32::INFINITY, f32::min);
+    let last = segments.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max);
+    let margin = MARGIN_MS * rate / 1000;
+    let start = at(first).saturating_sub(margin).min(len);
+    let end = (at(last) + margin).min(len).max(start);
+    Input::Slice(start..end)
+}
+
 /// Test audio: synthetic noise made here from a fixed seed, and the three
 /// CC0 words the CI downloads (plan Sources). Nothing is kept in the repo.
 #[cfg(test)]
@@ -273,5 +304,61 @@ mod tests {
         println!("c6 vad_ms={ms:?}");
         ms.sort();
         assert!(ms[2] <= 200, "median {} ms", ms[2]);
+    }
+
+    // ---- criterion 9 and the S2 rule: what Whisper gets
+
+    const S: usize = RATE; // one second, in samples
+
+    #[test]
+    fn no_speech_means_whisper_is_not_called() {
+        assert_eq!(input(Ok(vec![]), 10 * S), Input::Silence);
+    }
+
+    #[test]
+    fn a_vad_error_sends_the_whole_recording() {
+        assert_eq!(input(Err("boom".into()), 10 * S), Input::Whole("boom".into()));
+    }
+
+    #[test]
+    fn whisper_gets_500_ms_before_the_first_segment_to_500_ms_after_the_last() {
+        // segments in centiseconds: 1.0-1.8 s and 6.8-7.5 s, in 10 s
+        let got = input(Ok(vec![(100.0, 180.0), (680.0, 750.0)]), 10 * S);
+        assert_eq!(got, Input::Slice(S / 2..8 * S));
+    }
+
+    #[test]
+    fn a_word_after_35_s_of_silence_gets_a_slice_of_at_most_3_s() {
+        let got = input(Ok(vec![(3500.0, 3580.0)]), 37 * S);
+        assert_eq!(got, Input::Slice(34 * S + S / 2..36 * S + S * 3 / 10));
+    }
+
+    #[test]
+    fn the_slice_never_leaves_the_recording() {
+        assert_eq!(input(Ok(vec![(10.0, 60.0)]), S * 8 / 10), Input::Slice(0..S * 8 / 10));
+        assert_eq!(input(Ok(vec![(20.0, 95.0)]), S), Input::Slice(0..S));
+    }
+
+    #[test]
+    #[ignore = "audio: needs VOXIS_MODELS and VOXIS_TEST_CLIPS (CI meetrec-windows)"]
+    fn audio_c9_the_slice_holds_the_speech_and_drops_long_silence() {
+        let mut vad = vad();
+        let sim = at_peak(&word("sim-a"), NORMAL);
+        let oi = at_peak(&word("oi"), NORMAL);
+
+        let before = silence(35.0, 91);
+        let late = concat(&[&before, &sim, &silence(1.0, 92)]);
+        let Input::Slice(r) = input(vad.segments(&late), late.len()) else { panic!("no slice after 35 s of silence") };
+        println!("c9 after_35s_silence slice_ms={}", r.len() * 1000 / RATE);
+        assert!(r.len() <= 3 * RATE, "slice of {} samples", r.len());
+        assert!(r.start <= before.len() && r.end >= before.len() + sim.len(), "{r:?} misses the word");
+
+        let pad = silence(1.0, 93);
+        let pause = silence(5.0, 94);
+        let two = concat(&[&pad, &sim, &pause, &oi, &pad]);
+        let Input::Slice(r) = input(vad.segments(&two), two.len()) else { panic!("no slice for sim + oi") };
+        let (sim_at, oi_end) = (pad.len(), pad.len() + sim.len() + pause.len() + oi.len());
+        println!("c9 sim_pause_oi slice_ms={}", r.len() * 1000 / RATE);
+        assert!(r.start <= sim_at && r.end >= oi_end, "{r:?} misses a word or the pause");
     }
 }
