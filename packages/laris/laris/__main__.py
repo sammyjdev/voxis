@@ -97,6 +97,10 @@ def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["toggle"]:
         raise SystemExit(_toggle())
+    if argv[:1] == ["medir"]:
+        # one Mac measurement run (memory and stage times); writes no audio or text
+        from laris import medir
+        raise SystemExit(medir.main(argv[1:]))
 
     running = _daemon_already_running()
     if running is not None:

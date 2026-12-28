@@ -9,7 +9,7 @@ from typing import Callable, Generator, Tuple
 
 import numpy as np
 
-from laris import config
+from laris import config, medidor
 
 _Utterance = Tuple[np.ndarray, int]  # (float32 mono, sample_rate)
 
@@ -133,14 +133,18 @@ def record_while(
                 _take(q.get(timeout=0.1))
             except queue.Empty:
                 pass
+        if pressed.is_set():
+            medidor.anotar_limite()  # cut at the time limit, key still held
         while not q.empty():
             _take(q.get_nowait())
+    medidor.marca("gravado")
 
     if not chunks:
         return np.zeros(0, dtype=np.float32)
     audio = np.concatenate(chunks)
     if config.NOISE_REDUCTION == "on":
         audio = _denoise_chunk(audio, enabled=True)
+    medidor.marca("ruido")
     return audio
 
 

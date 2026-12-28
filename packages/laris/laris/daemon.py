@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from laris import config
+from laris import config, medidor
 from laris.amplitude import compute_amplitude
 from laris.events import VoiceEvent
 from laris.protocols import AssistantProtocol
@@ -128,7 +128,9 @@ def _run_hands_free_session(vad, stt, typer, overlay, voice_queue, active, ducke
                 if text:
                     typer(separator + text)
                     separator = " "
-                    print(f"[Voice] hands-free: {text!r} (audio={len(audio) / sample_rate:.1f}s, "
+                    # size and time only: laris.log must never hold what was dictated
+                    print(f"[Voice] hands-free: {len(text)} caracteres "
+                          f"(audio={len(audio) / sample_rate:.1f}s, "
                           f"stt={stt_seconds:.2f}s, amp={amplitude:.4f})")
                 voice_queue.put(VoiceEvent(phase="recording", amplitude=amplitude))
             except Exception as exc:  # noqa: BLE001 - one bad utterance must not end the session
@@ -190,6 +192,8 @@ def run(
     # only now is dictation real: the model is loaded and the key listener is
     # attached. The tray polls this to stop claiming "Ditado" during the ~3.6s
     # it takes to get here.
+    # off unless `laris medir` left its key file before this boot
+    medidor.iniciar()
     if on_ready is not None:
         on_ready()
     vad = None
@@ -233,16 +237,22 @@ def run(
         from laris.audio_capture import record_while
 
         phase, amplitude = voice_session.phase, 0.0
+        medidor.inicio_ditado()
         overlay.show(kind)
         voice_queue.put(VoiceEvent(phase="recording", amplitude=0.15))
         ducker.duck()
         try:
             audio = record_while(pressed, on_chunk=_make_live_amplitude_pusher(voice_queue))
             overlay.show("transcribing")
+            medidor.marca("tela")
             duration = len(audio) / config.SAMPLE_RATE
             if len(audio) >= config.SAMPLE_RATE // 2:
                 amplitude = compute_amplitude(audio)
+                medidor.marca("stt_ini")
+                started = time.monotonic()
                 text = stt.transcribe(audio, config.SAMPLE_RATE)
+                stt_seconds = time.monotonic() - started
+                medidor.marca("stt_fim")
                 if text:
                     phase = route_utterance(
                         text, voice_session, type_text,
@@ -250,7 +260,10 @@ def run(
                         agent_phrase_matcher=agent_phrase_matcher,
                         kiris_dispatch=kiris_dispatch,
                     )
-                    print(f"[Voice] {kind}: {text!r} ({duration:.1f}s, amp={amplitude:.4f}) -> phase={phase}")
+                    # after the paste: writes only if Cmd+V was sent
+                    medidor.fechar_ditado(duration)
+                    print(f"[Voice] {kind}: {len(text)} caracteres ({duration:.1f}s, "
+                          f"stt={stt_seconds:.2f}s, amp={amplitude:.4f}) -> phase={phase}")
                 else:
                     print(f"[Voice] {kind}: empty transcription ({duration:.1f}s, amp={amplitude:.4f})")
             else:
@@ -258,6 +271,7 @@ def run(
         except Exception as exc:  # noqa: BLE001 - one bad utterance must not kill the listener
             print(f"[Voice] {exc!r} (ignoring this utterance, voice loop keeps running)")
         finally:
+            medidor.descartar()
             ducker.restore()
             overlay.hide()
 
@@ -283,12 +297,15 @@ def run_always_on(make_voice_session, voice_queue=None) -> None:
 
     for audio, sample_rate in VadCapture().stream_utterances():
         try:
+            started = time.monotonic()
             text = stt.transcribe(audio, sample_rate)
+            stt_seconds = time.monotonic() - started
             if not text:
                 continue
             phase = voice_session.handle_utterance(text)
             amplitude = compute_amplitude(audio)
-            print(f"[Voice] heard: {text!r} -> phase={phase}")
+            print(f"[Voice] heard: {len(text)} caracteres (audio={len(audio) / sample_rate:.1f}s, "
+                  f"stt={stt_seconds:.2f}s) -> phase={phase}")
         except Exception as exc:  # noqa: BLE001 - one bad utterance must not kill the listener
             print(f"[Voice] {exc!r} (ignoring this utterance, voice loop keeps running)")
             continue

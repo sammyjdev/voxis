@@ -5,6 +5,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from laris import medidor
+
 _ALLOWED = {
     "cmd_r", "cmd_l",
     "shift_r", "shift_l",
@@ -108,6 +110,8 @@ class PushToTalk:
     def _on_release(self, key) -> None:
         if key != self._target:
             return
+        if self.pressed.is_set():
+            medidor.marca("solta")  # the instant the wait for the paste starts
         self.pressed.clear()
         if self._now() - self._press_started < _TAP_MAX_SECONDS:
             self._last_tap_at = self._now()
