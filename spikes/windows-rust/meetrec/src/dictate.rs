@@ -46,6 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[path = "latency.rs"]
 mod latency;
+#[path = "speech.rs"]
+mod speech;
 
 const RATE: u32 = 16_000;
 const PREROLL_MS: u32 = 200; // LARIS PREROLL_MS
