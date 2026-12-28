@@ -105,6 +105,10 @@ class Medidor:
     def _escrever(self, linha: dict) -> None:
         if self._linhas >= MAX_LINES:
             return
+        # `medir foto` removes the key file while Voxis is still open: from
+        # then on nothing is written, so the file is never made again
+        if not (self._path.parent / FLAG_NAME).exists():
+            return
         with self._path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(linha) + "\n")
         self._linhas += 1

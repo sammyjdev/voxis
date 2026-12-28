@@ -324,6 +324,7 @@ def test_the_always_on_log_line_has_size_and_time_not_text(monkeypatch, capsys):
 def test_the_measurement_file_stops_growing_at_2000_lines(pasta):
     from laris.medidor import Medidor
 
+    _ligar(pasta)  # the meter is on (criterion 18: WHILE it is on)
     path = pasta / "laris-medicao.jsonl"
     path.write_text("{}\n" * 1998)
     m = Medidor(path)
@@ -398,3 +399,26 @@ def test_a_failed_paste_never_marks_cmd_v(monkeypatch):
     dictation.type_text("ola")
 
     assert "colar" not in events
+
+
+# fix pass F2: `medir foto` removes the key file while Voxis is still open
+def test_once_the_key_file_is_removed_the_open_engine_writes_nothing_more(
+        pasta, monkeypatch):
+    _ligar(pasta)
+    _run(monkeypatch, n=1)
+    assert [l["tipo"] for l in _linhas(pasta)] == ["cabecalho", "ditado"]
+
+    (pasta / "laris-medir-ligado").unlink()
+    (pasta / "laris-medicao.jsonl").unlink()
+    import laris.medidor as medidor_mod
+    from laris import medidor
+
+    clock = _Clock()
+    monkeypatch.setattr(medidor_mod, "_mono", clock)
+    medidor.inicio_ditado()
+    for m in medidor.MARCAS:
+        clock.t += 0.01
+        medidor.marca(m)
+    medidor.fechar_ditado(1.5)
+
+    assert list(pasta.iterdir()) == []

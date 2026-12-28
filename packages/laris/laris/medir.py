@@ -488,11 +488,12 @@ def medir(pasta: Path, agora: Callable[[], float] = time.time,
         escrever("Medição do Voxis: só números, nenhum áudio e nenhum texto ditado.")
         escrever("1. Feche o Voxis pelo menu (Sair) e abra de novo, do jeito de sempre.")
         escrever("2. Espere, sem ditar. Este Terminal avisa quando começar.")
+        escrever("Feche o Safari e o Mail até o fim: as páginas deles somariam na conta do Voxis.")
         while not cab:
             if agora() - inicio >= CABECALHO_S:
                 flag.unlink(missing_ok=True)
                 escrever("o Voxis abriu de outra pasta ou não abriu")
-                escrever("Volte ao ramo anterior (git switch -), reabra o Voxis e avise o Parker.")
+                escrever("Volte ao ramo de antes com git switch <o ramo que você anotou no passo 1>, reabra o Voxis e avise o Parker.")
                 return 2
             tique(amostrar=False)
         campos.update(medidor=cab.get("medidor"), python=cab.get("python"),
@@ -523,6 +524,9 @@ def medir(pasta: Path, agora: Callable[[], float] = time.time,
     escrever(formatar_bloco(campos))
     if completa:
         escrever("No fim do dia, rode: .venv/bin/python -m laris medir foto")
+    else:
+        escrever("O medidor continua ligado. Para desligar e apagar os arquivos, rode:"
+                 " .venv/bin/python -m laris medir foto")
     try:
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"tipo": "resultado",
@@ -577,7 +581,8 @@ def foto(pasta: Path, agora: Callable[[], float] = time.time,
     escrever(formatar_bloco(campos))
     flag.unlink(missing_ok=True)
     path.unlink(missing_ok=True)
-    escrever("O medidor foi desligado. Para voltar ao ramo anterior: git switch - e reabra o Voxis.")
+    escrever("O medidor foi desligado e os arquivos dele foram apagados.")
+    escrever("Para voltar: git switch <o ramo que você anotou no passo 1> e reabra o Voxis.")
     return 0
 
 

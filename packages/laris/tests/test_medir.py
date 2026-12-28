@@ -481,3 +481,48 @@ def test_medir_is_a_subcommand_of_python_m_laris(monkeypatch):
         main_mod.main(["medir", "foto"])
 
     assert seen == [[], ["foto"]]
+
+
+# fix pass F1: an unfinished run leaves the meter on until `medir foto`
+def test_an_unfinished_run_says_how_to_switch_the_meter_off(tmp_path):
+    world = FakeWorld(tmp_path, dictate=False)
+    assert _medir(tmp_path, world) == 1
+    text = "\n".join(world.out)
+    after = text[text.index("FIM"):]
+
+    assert ".venv/bin/python -m laris medir foto" in after
+
+    from laris import medir
+
+    medir.foto(tmp_path, agora=world.agora, dormir=world.dormir, escrever=world.escrever,
+               ler_amostra=world.ler_amostra, ler_swap=world.ler_swap)
+    assert list(tmp_path.iterdir()) == []
+
+
+# fix pass F3: `git switch -` follows the reflog, not the branch Sammy came from
+def test_no_message_sends_back_with_git_switch_dash(tmp_path):
+    runs = []
+    for world in (FakeWorld(tmp_path), FakeWorld(tmp_path, write_header=False)):
+        _medir(tmp_path, world)
+        runs.append("\n".join(world.out))
+    from laris import medir
+
+    world = FakeWorld(tmp_path)
+    medir.foto(tmp_path, agora=world.agora, dormir=world.dormir, escrever=world.escrever,
+               ler_amostra=world.ler_amostra, ler_swap=world.ler_swap)
+    runs.append("\n".join(world.out))
+
+    for text in runs:
+        assert "git switch -" not in text
+    assert "o ramo que você anotou no passo 1" in runs[1]
+    assert "o ramo que você anotou no passo 1" in runs[2]
+
+
+# fix pass F4: other apps' web pages would count as the orb's
+def test_the_guide_asks_to_close_safari_and_mail(tmp_path):
+    world = FakeWorld(tmp_path)
+    _medir(tmp_path, world)
+    text = "\n".join(world.out)
+
+    assert "Safari" in text and "Mail" in text
+    assert text.index("Safari") < text.index("Frase 1 ")
