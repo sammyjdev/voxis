@@ -2,6 +2,8 @@
 # Build GrantMic.app - a tiny Swift helper the tray launches via `open` to raise
 # the mic prompt. Shares VOXIS's bundle id so the grant lands on the app.
 # macOS only; a no-op elsewhere. Signed here; the outer bundle deep-signs too.
+# VOXIS_SIGN_IDENTITY picks the identity: "VOXIS Dev" (local-only) by default,
+# "-" (ad-hoc) in CI, where that identity does not exist.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -24,5 +26,5 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 
-codesign --force --sign "VOXIS Dev" "$APP"
+codesign --force --sign "${VOXIS_SIGN_IDENTITY:-VOXIS Dev}" "$APP"
 echo "built $APP"

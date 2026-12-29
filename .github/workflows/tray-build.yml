@@ -4,6 +4,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: >-
+          CUDA architectures for the cuda installer, ';'-separated
+          (RTX 40xx = 89; a tag push always builds 75;86;89;120)
+        type: string
+        default: "89"
 
 # least privilege: read by default; only the jobs that draft a release or
 # upload to one get write
@@ -11,13 +18,18 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  macos:
     # macOS only: LARIS transcribes with mlx-whisper (Apple Silicon) and the
     # tray drives macOS-specific TCC and menu-bar APIs. Windows is the
     # `windows` job below.
     runs-on: macos-latest
     permissions:
       contents: write # tauri-action drafts the release and uploads the .dmg
+    env:
+      # "VOXIS Dev" lives only on the owner's Mac; CI signs ad-hoc. The mic
+      # helper reads VOXIS_SIGN_IDENTITY, the Tauri bundler APPLE_SIGNING_IDENTITY.
+      VOXIS_SIGN_IDENTITY: "-"
+      APPLE_SIGNING_IDENTITY: "-"
     steps:
       # actions pinned by commit SHA (a moved tag can ship malicious code) -
       # comments track the human-readable version
@@ -40,6 +52,12 @@ jobs:
       - name: Install frontend deps
         working-directory: apps/tray
         run: npm install
+
+      # tauri.conf.json lists resources/GrantMic.app, so the build script
+      # needs it before cargo compiles anything; the bundle step rebuilds it
+      - name: Build the mic helper
+        working-directory: apps/tray/src-tauri
+        run: bash build-mic-helper.sh
 
       - name: Rust tests
         working-directory: apps/tray/src-tauri
@@ -78,6 +96,10 @@ jobs:
       fail-fast: false
       matrix:
         edition: [cuda, vulkan]
+    env:
+      # tag pushes ship the full set; manual runs build the input (default 89).
+      # Read only through this env var, never interpolated into a script.
+      CUDA_ARCHS: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_archs || '75;86;89;120' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -118,6 +140,27 @@ jobs:
           cuda: '13.3.1'
           method: local
 
+      # meetrec's whisper.cpp/CUDA compile (the slow part) lands in C:\vxic,
+      # outside rust-cache. Cache it per architecture list, so a "89" run and a
+      # tag run never share objects. Saved only when the job succeeds; the
+      # first run for a new list still builds cold.
+      - name: Cache key for the CUDA build
+        if: matrix.edition == 'cuda'
+        id: cudakey
+        shell: pwsh
+        run: |
+          if ($env:CUDA_ARCHS -notmatch '^\d+(;\d+)*$') { throw "bad CUDA_ARCHS: $env:CUDA_ARCHS" }
+          "archs=$($env:CUDA_ARCHS -replace ';', '-')" >> $env:GITHUB_OUTPUT
+
+      - name: Cache the meetrec CUDA build
+        if: matrix.edition == 'cuda'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\vxic
+          key: meetrec-cuda-13.3.1-${{ steps.cudakey.outputs.archs }}-${{ hashFiles('spikes/windows-rust/Cargo.lock', 'spikes/windows-rust/**/Cargo.toml') }}
+          restore-keys: |
+            meetrec-cuda-13.3.1-${{ steps.cudakey.outputs.archs }}-
+
       - name: Install frontend deps
         working-directory: apps/tray
         run: npm install
@@ -126,7 +169,8 @@ jobs:
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '' }
-          $buildArgs = @{ Edition = '${{ matrix.edition }}'; CudaArchs = '75;86;89;120' }
+          if ($env:CUDA_ARCHS -notmatch '^\d+(;\d+)*$') { throw "bad CUDA_ARCHS: $env:CUDA_ARCHS" }
+          $buildArgs = @{ Edition = '${{ matrix.edition }}'; CudaArchs = $env:CUDA_ARCHS }
           if ($version) { $buildArgs.Version = $version }
           ./scripts/windows/build-installer.ps1 @buildArgs
 
@@ -137,8 +181,7 @@ jobs:
           if-no-files-found: error
 
   # On a tag, the two installers go to the tag's draft release, created here
-  # when missing. It does not wait for the macOS job: that one has failed
-  # since the mic helper started signing with a local-only identity.
+  # when missing. It does not wait for the macOS job.
   windows-release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [windows]
