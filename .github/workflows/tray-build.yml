@@ -140,6 +140,27 @@ jobs:
           cuda: '13.3.1'
           method: local
 
+      # meetrec's whisper.cpp/CUDA compile (the slow part) lands in C:\vxc,
+      # outside rust-cache. Cache it per architecture list, so a "89" run and a
+      # tag run never share objects. Saved only when the job succeeds; the
+      # first run for a new list still builds cold.
+      - name: Cache key for the CUDA build
+        if: matrix.edition == 'cuda'
+        id: cudakey
+        shell: pwsh
+        run: |
+          if ($env:CUDA_ARCHS -notmatch '^\d+(;\d+)*$') { throw "bad CUDA_ARCHS: $env:CUDA_ARCHS" }
+          "archs=$($env:CUDA_ARCHS -replace ';', '-')" >> $env:GITHUB_OUTPUT
+
+      - name: Cache the meetrec CUDA build
+        if: matrix.edition == 'cuda'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\vxc
+          key: meetrec-cuda-13.3.1-${{ steps.cudakey.outputs.archs }}-${{ hashFiles('spikes/windows-rust/Cargo.lock', 'spikes/windows-rust/**/Cargo.toml') }}
+          restore-keys: |
+            meetrec-cuda-13.3.1-${{ steps.cudakey.outputs.archs }}-
+
       - name: Install frontend deps
         working-directory: apps/tray
         run: npm install
