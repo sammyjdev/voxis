@@ -140,7 +140,7 @@ jobs:
           cuda: '13.3.1'
           method: local
 
-      # meetrec's whisper.cpp/CUDA compile (the slow part) lands in C:\vxc,
+      # meetrec's whisper.cpp/CUDA compile (the slow part) lands in C:\vxic,
       # outside rust-cache. Cache it per architecture list, so a "89" run and a
       # tag run never share objects. Saved only when the job succeeds; the
       # first run for a new list still builds cold.
@@ -156,7 +156,7 @@ jobs:
         if: matrix.edition == 'cuda'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: C:\vxc
+          path: C:\vxic
           key: meetrec-cuda-13.3.1-${{ steps.cudakey.outputs.archs }}-${{ hashFiles('spikes/windows-rust/Cargo.lock', 'spikes/windows-rust/**/Cargo.toml') }}
           restore-keys: |
             meetrec-cuda-13.3.1-${{ steps.cudakey.outputs.archs }}-
