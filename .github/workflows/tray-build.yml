@@ -4,6 +4,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: >-
+          CUDA architectures for the cuda installer, ';'-separated
+          (RTX 40xx = 89; a tag push always builds 75;86;89;120)
+        type: string
+        default: "89"
 
 # least privilege: read by default; only the jobs that draft a release or
 # upload to one get write
@@ -89,6 +96,10 @@ jobs:
       fail-fast: false
       matrix:
         edition: [cuda, vulkan]
+    env:
+      # tag pushes ship the full set; manual runs build the input (default 89).
+      # Read only through this env var, never interpolated into a script.
+      CUDA_ARCHS: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_archs || '75;86;89;120' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -137,7 +148,8 @@ jobs:
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '' }
-          $buildArgs = @{ Edition = '${{ matrix.edition }}'; CudaArchs = '75;86;89;120' }
+          if ($env:CUDA_ARCHS -notmatch '^\d+(;\d+)*$') { throw "bad CUDA_ARCHS: $env:CUDA_ARCHS" }
+          $buildArgs = @{ Edition = '${{ matrix.edition }}'; CudaArchs = $env:CUDA_ARCHS }
           if ($version) { $buildArgs.Version = $version }
           ./scripts/windows/build-installer.ps1 @buildArgs
 
