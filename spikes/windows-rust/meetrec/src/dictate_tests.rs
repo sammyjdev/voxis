@@ -651,3 +651,234 @@ fn a_restore_failure_hides_the_orb_in_both_modes() {
     assert!(hide_orb_after(&failed, false, false), "push-to-talk, key held again");
     assert!(!hide_orb_after(&none, true, false), "no previous text is not a failure");
 }
+
+// ------------------------------------------------------------ plan windows-silencio: the engine on audio (S1)
+//
+// The `audio_` tests need VOXIS_MODELS (ggml-large-v3-turbo.bin and
+// ggml-silero-v5.1.2.bin) and VOXIS_TEST_CLIPS (the 3 CC0 words). CI
+// meetrec-windows downloads them by their pins and runs these with
+// `--ignored`; a missing file fails the test, it never skips it. They print
+// counts only, never the text Whisper returns.
+
+use whisper_rs::WhisperVadParams;
+
+fn model_file(name: &str) -> String {
+    let dir = std::env::var_os("VOXIS_MODELS").map(PathBuf::from).expect("VOXIS_MODELS must hold the models");
+    let path = dir.join(name);
+    assert!(path.is_file(), "missing {}", path.display());
+    path.to_string_lossy().into_owned()
+}
+
+fn silero() -> String {
+    model_file("ggml-silero-v5.1.2.bin")
+}
+
+/// The Whisper parameters dictate ran with at 8a12ec0, frozen here: the
+/// VAD lines that whisper-rs's `state.full` never reads included.
+fn params_at_8a12ec0(prompt: &str, vad: &str) -> FullParams<'static, 'static> {
+    let mut p = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
+    p.set_language(Some(crate::LANGUAGE));
+    p.set_no_context(true);
+    p.set_no_timestamps(true);
+    p.set_print_progress(false);
+    p.set_print_realtime(false);
+    p.set_print_special(false);
+    p.set_print_timestamps(false);
+    if !prompt.is_empty() {
+        p.set_initial_prompt(prompt);
+    }
+    p.set_vad_model_path(Some(vad));
+    p.enable_vad(true);
+    p.set_vad_params(WhisperVadParams::new());
+    p
+}
+
+/// One Whisper state for every audio test, loaded and warmed like the app
+/// (1 s of zeros), with the app's log hook in place.
+fn engine() -> std::sync::MutexGuard<'static, whisper_rs::WhisperState> {
+    static ENGINE: std::sync::OnceLock<Mutex<whisper_rs::WhisperState>> = std::sync::OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            install_whisper_log();
+            let model = model_file("ggml-large-v3-turbo.bin");
+            let (vad, path) = (silero(), PathBuf::from(&model));
+            let (_ctx, state) = prepare_model(
+                &path,
+                || WhisperContext::new_with_params(&model, WhisperContextParameters::default()),
+                |ctx| ctx.create_state(),
+                |state| state.full(params_at_8a12ec0(DEFAULT_PROMPT, &vad), &vec![0.0f32; RATE as usize]).map(|_| ()),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            Mutex::new(state)
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// What dictate did at 8a12ec0 with one recording: `state.full`, then the
+/// trimmed text.
+fn transcribe_like_8a12ec0(state: &mut whisper_rs::WhisperState, audio: &[f32]) -> String {
+    state.full(params_at_8a12ec0(DEFAULT_PROMPT, &silero()), audio).expect("whisper ran");
+    state.as_iter().map(|s| s.to_string()).collect::<String>().trim().to_owned()
+}
+
+/// `e_ai=1` when the text holds "E aí" in any case, accent or punctuation.
+fn says_e_ai(text: &str) -> bool {
+    let plain: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'í' | 'ì' | 'î' => 'i',
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        })
+        .collect();
+    plain.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["e", "ai"])
+}
+
+#[test]
+fn e_ai_is_found_in_any_spelling_and_only_as_the_two_words() {
+    assert!(says_e_ai("E aí"));
+    assert!(says_e_ai("e ai."));
+    assert!(says_e_ai("Obrigado. E aí, tudo bem?"));
+    assert!(!says_e_ai("Eai"));
+    assert!(!says_e_ai("sim"));
+    assert!(!says_e_ai(""));
+}
+
+#[test]
+#[ignore = "audio: needs VOXIS_MODELS and VOXIS_TEST_CLIPS (CI meetrec-windows)"]
+fn audio_c3_state_full_writes_no_vad_line_and_the_separate_vad_does() {
+    let mut state = engine();
+    let _one_at_a_time = crate::test_lock();
+    let silence = speech::clips::silence(10.0, 31);
+    let mut vad = speech::Vad::open(&silero()).expect("the VAD opens");
+
+    let before = latency::counters();
+    transcribe_like_8a12ec0(&mut state, &silence);
+    let full = latency::counters().since(&before).wlog;
+    let before = latency::counters();
+    vad.segments(&silence).expect("the VAD ran");
+    let separate = latency::counters().since(&before).wlog;
+
+    println!("c3 state_full_wlog={full} separate_vad_wlog={separate}");
+    assert_eq!(full, 0, "state.full with today's VAD params wrote whisper log lines");
+    assert!(separate >= 1, "the separate VAD wrote no whisper log line");
+}
+
+#[test]
+#[ignore = "audio: needs VOXIS_MODELS and VOXIS_TEST_CLIPS (CI meetrec-windows)"]
+fn audio_c4_todays_path_on_silence_fan_and_keyboard_prints_only_counts() {
+    let mut state = engine();
+    let clips = [
+        ("silence_10s", speech::clips::silence(10.0, 41)),
+        ("fan_30s", speech::clips::fan(30.0, 42)),
+        ("keyboard_30s", speech::clips::keyboard(30.0, 43)),
+    ];
+    let mut heard = 0;
+    for (name, audio) in &clips {
+        let text = transcribe_like_8a12ec0(&mut state, audio);
+        let e_ai = says_e_ai(&text) as u8;
+        heard += e_ai;
+        println!("c4 clip={name} chars={} e_ai={e_ai}", text.chars().count());
+    }
+    println!("c4 {}", if heard > 0 { "reproduzido" } else { "nao reproduzido" });
+}
+
+// ------------------------------------------------------------ plan windows-silencio: silence pastes nothing (S2)
+
+/// A job as the hook hands it over, for the latency line.
+fn job_of(audio: &[f32], hands_free: bool) -> Job {
+    Job { audio: audio.to_vec(), hands_free, released: 1, hook: None, stop: None, ui: None, rs: Duration::ZERO, sent: Instant::now() }
+}
+
+/// One dictation the way the worker runs it: `hear`, then the text only
+/// when Whisper ran. Returns (Whisper calls, the samples it got, the text).
+fn dictate_with(state: &mut whisper_rs::WhisperState, vad: Option<&mut speech::Vad>, audio: &[f32], log: &mut Vec<String>) -> (usize, usize, String) {
+    let (mut calls, mut got) = (0, 0);
+    let ran = hear(vad, audio, &mut |l| log.push(l.to_owned()), |a| {
+        calls += 1;
+        got = a.len();
+        state.full(whisper_params(DEFAULT_PROMPT), a).map(|_| ())
+    })
+    .expect("whisper ran");
+    let text = dictation_text(ran, state);
+    (calls, got, text)
+}
+
+#[test]
+fn a_vad_that_did_not_open_sends_the_whole_recording_and_logs_vad_off() {
+    let opened = speech::Vad::open("no-such-vad-model.bin");
+    let audio = vec![0.0f32; 3 * RATE as usize];
+    let (mut log, mut got) = (Vec::new(), None);
+
+    assert!(opened.is_err(), "a missing VAD model does not open");
+    let ran = hear(opened.ok().as_mut(), &audio, &mut |l| log.push(l.to_owned()), |a| {
+        got = Some(a.len());
+        Ok::<(), String>(())
+    });
+
+    assert_eq!(ran, Ok(true));
+    assert_eq!(got, Some(audio.len()), "Whisper got the whole recording");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].starts_with("vad=off: "), "{log:?}");
+}
+
+#[test]
+fn nothing_pasted_keeps_todays_orb_hidden_in_key_mode_and_listening_in_hands_free() {
+    assert!(hide_orb_after(&PasteOutcome::Empty, false, true), "key mode, idle: the orb hides");
+    assert!(!hide_orb_after(&PasteOutcome::Empty, true, false), "hands-free: the orb keeps listening");
+}
+
+#[test]
+#[ignore = "audio: needs VOXIS_MODELS and VOXIS_TEST_CLIPS (CI meetrec-windows)"]
+fn audio_c7_silence_after_a_dictation_calls_no_whisper_and_pastes_nothing_in_both_modes() {
+    let mut state = engine();
+    let mut vad = speech::Vad::open(&silero()).expect("the VAD opens");
+    let sim = speech::clips::at_peak(&speech::clips::word("sim-a"), speech::clips::NORMAL);
+    let pad = speech::clips::silence(1.0, 71);
+    let first = speech::clips::concat(&[&pad, &sim, &pad]);
+    let mut log = Vec::new();
+
+    let (calls, _, text) = dictate_with(&mut state, Some(&mut vad), &first, &mut log);
+    assert_eq!(calls, 1);
+    assert!(!text.is_empty(), "the dictation before the silence has text");
+
+    for hands_free in [false, true] {
+        let silence = speech::clips::silence(10.0, 72 + hands_free as u64);
+        let (calls, _, text) = dictate_with(&mut state, Some(&mut vad), &silence, &mut log);
+        let line = latency_job(&job_of(&silence, hands_free), [Duration::ZERO; 2], latency::counters(), None, Some((Duration::ZERO, 1, text.chars().count() as u64, &PasteOutcome::Empty)));
+        println!("c7 hands_free={hands_free} whisper_calls={calls} chars={}", text.chars().count());
+        assert_eq!(calls, 0, "Whisper was called on silence");
+        // counts only in the messages: never the transcribed text
+        assert!(text.is_empty(), "never the last dictation's text: chars={}", text.chars().count());
+        assert!(paste_text(&text).is_none(), "nothing to paste");
+        let line = format!("{line:?}");
+        assert!(line.contains("chars: 0,") && line.contains("paste: Empty"), "{line}");
+    }
+    assert!(log.is_empty(), "{log:?}");
+}
+
+#[test]
+#[ignore = "audio: needs VOXIS_MODELS and VOXIS_TEST_CLIPS (CI meetrec-windows)"]
+fn audio_c10_whisper_runs_on_all_24_speech_clips_and_the_6_normal_ones_have_text() {
+    let mut state = engine();
+    let mut vad = speech::Vad::open(&silero()).expect("the VAD opens");
+    let clips = speech::clips::with_speech();
+    assert_eq!(clips.len(), 24);
+    let (mut called, mut empty) = (0, Vec::new());
+    for (name, audio, _) in &clips {
+        let mut log = Vec::new();
+        let (calls, got, text) = dictate_with(&mut state, Some(&mut vad), audio, &mut log);
+        let chars = text.chars().count();
+        println!("c10 clip={name} whisper_calls={calls} slice_ms={} chars={chars}", got * 1000 / RATE as usize);
+        called += calls;
+        let normal = name.ends_with("_normal_alone") || name.ends_with("_normal_after_35s_silence");
+        if normal && chars == 0 {
+            empty.push(name.clone());
+        }
+    }
+    assert_eq!(called, 24, "Whisper ran on every speech clip");
+    assert!(empty.is_empty(), "no text on: {empty:?}");
+}

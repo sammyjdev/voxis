@@ -1,0 +1,113 @@
+name: meetrec-windows
+
+# meetrec's own tests on Windows, with the real models and three CC0 words
+# (plan windows-silencio, criteria 1 and 2). Runs on every pull request push
+# that touches the native app or this file. Read-only: no artifacts, no
+# release, nothing leaves the runner. No audio enters the repo.
+on:
+  pull_request:
+    paths:
+      - "spikes/windows-rust/**"
+      - ".github/workflows/meetrec-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # short target dir (MAX_PATH), as scripts/windows/meetrec-test.cmd
+      CARGO_TARGET_DIR: C:\vxc
+      CMAKE_GENERATOR: Ninja
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      # tests that already failed at 8a12ec0, before this plan touched
+      # dictate.rs, one name per line; any other failure fails the job
+      KNOWN_FAILING: |
+    steps:
+      # actions pinned by commit SHA, the same pins as tray-build.yml
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master @ 2026-07-17
+        with:
+          toolchain: stable
+
+      # vcvars64 for the C++ build of whisper.cpp, as meetrec-test.cmd does
+      - name: MSVC environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio with the C++ tools" }
+          $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE) { throw "vcvars64 failed" }
+          foreach ($line in $vars) { if ($line -match '^([^=]+)=(.*)$' -and [Environment]::GetEnvironmentVariable($Matches[1]) -ne $Matches[2]) { "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV } }
+          "VOXIS_MODELS=$env:RUNNER_TEMP\models" >> $env:GITHUB_ENV
+          "VOXIS_TEST_CLIPS=$env:RUNNER_TEMP\clips" >> $env:GITHUB_ENV
+
+      # the 2 models by the pins in models.rs, and the 3 CC0 words; any
+      # sha256 that differs stops the job. Wikimedia answers 429 to quick
+      # repeated requests: each file gets up to 6 tries, 20 s apart and more
+      - name: Models and test clips
+        shell: pwsh
+        run: |
+          function Get-Pinned($url, $sha, $out) {
+            for ($try = 1; ; $try++) {
+              try { Invoke-WebRequest $url -OutFile $out -UserAgent "voxis-ci/1.0 (https://github.com/sammyjdev/voxis)"; break }
+              catch { $why = $_.Exception.Response.StatusCode; if (-not $why) { $why = $_.Exception.GetType().Name }; if ($try -ge 6) { throw "$(Split-Path $out -Leaf): download failed after $try tries ($why)" }; "retry $try $(Split-Path $out -Leaf) ($why)"; Start-Sleep -Seconds (20 * $try) }
+            }
+            $got = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $sha) { throw "$(Split-Path $out -Leaf): sha256 $got, expected $sha" }
+            "ok $(Split-Path $out -Leaf)"
+          }
+          New-Item -ItemType Directory -Force $env:VOXIS_MODELS, $env:VOXIS_TEST_CLIPS | Out-Null
+          $src = Get-Content spikes/windows-rust/meetrec/src/models.rs -Raw
+          $pins = [regex]::Matches($src, 'url:\s*"(https://[^"]+/([^"/]+\.bin))",\s*sha256:\s*"([0-9a-f]{64})"')
+          if ($pins.Count -ne 2) { throw "expected 2 model pins in models.rs, found $($pins.Count)" }
+          foreach ($p in $pins) { Get-Pinned $p.Groups[1].Value $p.Groups[3].Value (Join-Path $env:VOXIS_MODELS $p.Groups[2].Value) }
+          $clips = @(
+            @('sim-a.wav', 'https://upload.wikimedia.org/wikipedia/commons/d/d7/LL-Q5146_%28por%29-JnpoJuwan-sim.wav', '6f64d94660a64ab2bf9e098430fea592ad6c646222dbe6a44166a421bf6e3581'),
+            @('sim-b.wav', 'https://upload.wikimedia.org/wikipedia/commons/7/73/LL-Q5146_%28por%29-Waldyrious-sim.wav', 'd88271130dea2002769cd78ce2e824a6bfacd383ae8822a1ac59f4f5cf393efe'),
+            @('oi.wav', 'https://upload.wikimedia.org/wikipedia/commons/7/73/LL-Q5146_%28por%29-Cathodography-oi.wav', '560fc0668c5d1c8674ca2afe41692531f26978900cdc72e1c46c226a47028cfd')
+          )
+          foreach ($c in $clips) { Get-Pinned $c[1] $c[2] (Join-Path $env:VOXIS_TEST_CLIPS $c[0]); Start-Sleep -Seconds 5 }
+
+      # criterion 1: the whole suite; a failure outside KNOWN_FAILING fails
+      - name: cargo test -p meetrec --release --no-default-features
+        shell: pwsh
+        working-directory: spikes/windows-rust
+        run: |
+          cargo test -p meetrec --release --no-default-features --no-fail-fast 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP\suite.txt
+          $code = $LASTEXITCODE
+          $out = Get-Content $env:RUNNER_TEMP\suite.txt
+          if (-not ($out -match '^test result: ')) { throw "the suite did not run (build failed?)" }
+          $known = $env:KNOWN_FAILING -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $failed = $out | Where-Object { $_ -match '^test (\S+) \.\.\. FAILED' } | ForEach-Object { ($_ -split ' ')[1] }
+          $new = $failed | Where-Object { $known -notcontains $_ }
+          "failed: $(@($failed).Count), known: $(@($known).Count)"
+          foreach ($f in $failed) { if ($known -contains $f) { "known failing: $f" } else { "NEW FAILURE: $f" } }
+          if (@($new).Count -gt 0) { throw "$(@($new).Count) failure(s) outside KNOWN_FAILING" }
+          # a test binary that aborts (an access violation) prints no FAILED line
+          if ($code -ne 0 -and @($failed).Count -eq 0) { throw "cargo test exited $code with no FAILED line" }
+          exit 0
+
+      # criteria 2-6 (and S2's audio criteria): every ignored test is an
+      # audio test, and every one of them must run and pass, none skipped
+      - name: audio tests (real models, CC0 words)
+        shell: pwsh
+        working-directory: spikes/windows-rust
+        run: |
+          $listed = cargo test -p meetrec --release --no-default-features -- --ignored --list 2>$null | Where-Object { $_ -match ': test$' }
+          $names = $listed | ForEach-Object { $_ -replace ': test$', '' }
+          $other = $names | Where-Object { ($_ -split '::')[-1] -notlike 'audio_*' }
+          if (@($other).Count -gt 0) { throw "ignored tests that are not audio tests: $($other -join ', ')" }
+          if (@($names).Count -eq 0) { throw "no audio tests found" }
+          cargo test -p meetrec --release --no-default-features -- --ignored --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP\audio.txt | Where-Object { $_ -notmatch '^whisper_|^ggml_|^load_backend' }
+          $code = $LASTEXITCODE
+          $results = Get-Content $env:RUNNER_TEMP\audio.txt | Where-Object { $_ -match '^test result: ' }
+          $passed = 0; $ignored = 0
+          foreach ($r in $results) { if ($r -match '(\d+) passed') { $passed += [int]$Matches[1] }; if ($r -match '(\d+) ignored') { $ignored += [int]$Matches[1] } }
+          "audio tests listed: $(@($names).Count), passed: $passed, ignored: $ignored"
+          if ($code -ne 0) { throw "audio tests failed" }
+          if ($passed -ne @($names).Count -or $ignored -ne 0) { throw "an audio test did not run" }
+          exit 0
