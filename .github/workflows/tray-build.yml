@@ -1,5 +1,8 @@
 name: tray-build
 
+# parallel manual runs are told apart by their generation
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('tray-build gpu {0}', inputs.cuda_archs) || github.ref_name }}
+
 on:
   push:
     tags: ["v*"]
@@ -7,10 +10,19 @@ on:
     inputs:
       cuda_archs:
         description: >-
-          CUDA architectures for the cuda installer, ';'-separated
-          (RTX 40xx = 89; a tag push always builds 75;86;89;120)
-        type: string
+          GPU generation to build the cuda installer for, one CUDA
+          architecture (RTX 40xx = 89, 30xx = 86, 20xx = 75, 50xx = 120).
+          Each generation has its own build cache, so runs of different
+          generations can go in parallel. A tag push always builds 75;86;89;120
+        type: choice
+        options: ["89", "75", "86", "120"]
         default: "89"
+      cuda_only:
+        description: >-
+          Build only the Windows cuda installer (skip macOS and Windows
+          vulkan). A tag push always builds everything
+        type: boolean
+        default: true
 
 # least privilege: read by default; only the jobs that draft a release or
 # upload to one get write
@@ -19,6 +31,7 @@ permissions:
 
 jobs:
   macos:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.cuda_only }}
     # macOS only: LARIS transcribes with mlx-whisper (Apple Silicon) and the
     # tray drives macOS-specific TCC and menu-bar APIs. Windows is the
     # `windows` job below.
@@ -95,7 +108,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        edition: [cuda, vulkan]
+        # a cuda-only manual run drops vulkan; every other trigger builds both
+        edition: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.cuda_only && '["cuda"]' || '["cuda","vulkan"]') }}
     env:
       # tag pushes ship the full set; manual runs build the input (default 89).
       # Read only through this env var, never interpolated into a script.
